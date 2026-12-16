@@ -3,7 +3,7 @@
 import asyncio
 import json
 import os
-import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -12,7 +12,6 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import patch
 
 import inference
 
@@ -44,17 +43,21 @@ class Model(BaseHTTPRequestHandler):
     def respond(self, request, state):
         history = request["messages"]
         message = {"role": "assistant", "content": "recovered"}
+        normal = "GOAL_MARKER" in str(history[1]["content"])
         if request["model"] == "test-title":
             state.titled = True
             time.sleep(1)  # force contention with the next main request
             message["content"] = "Test title"
-        elif len(state.calls) == 0:
+        elif normal:
+            message["content"] = "Understood"
+        elif not state.calls or (state.search_again and history[-1]["content"] == state.calls[0][-1]["content"]):
+            state.search_again = False
             message.update(content=None, tool_calls=[{
-                "index": 0, "id": "read1", "type": "function",
-                "function": {"name": "read_file", "arguments": '{"path":"sample.txt"}'},
+                "index": 0, "id": f"search{len(state.calls)}", "type": "function",
+                "function": {"name": "session_search", "arguments": "{}"},
             }])
         elif len(state.calls) == 1:
-            message["content"] = "file read"
+            message["content"] = "goals checked"
         elif state.failure is None or time.monotonic() - state.failure < 2:
             # Fail the stream and Hermes' immediate non-streaming probe.
             state.failure = state.failure or time.monotonic()
@@ -62,9 +65,11 @@ class Model(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'{"error":{"message":"overloaded","type":"server_error"}}')
             return
-        if request["model"] == "test-model":
+        if request["model"] == "test-model" and not normal:
             state.calls.append(history)
-            if len(state.calls) >= 4:
+            if history[-1]["role"] == "tool" and "GOAL_MARKER_B" in str(history[-1]):
+                state.found.set()
+            if len(state.calls) >= 4 and not message.get("tool_calls"):
                 state.ready.set()
                 time.sleep(0.5)
         self.send_response(200)
@@ -87,8 +92,6 @@ class Model(BaseHTTPRequestHandler):
 
 class InferenceTest(unittest.IsolatedAsyncioTestCase):
     async def test_stream_close_and_cancelled_waiter(self):
-        self.enterContext(patch.object(inference, "_subscription", "test"))
-        self.enterContext(patch.object(inference, "_viewers", {"test": True}))
         started, finish = asyncio.Event(), asyncio.Event()
 
         @inference.serialized_async
@@ -119,57 +122,82 @@ class ContinuousTest(unittest.TestCase):
         (home / "plugins").mkdir(parents=True)
         (home / "plugins/hermes-continuous-mode").symlink_to(Path(__file__).resolve().parent)
         (home / "SOUL.md").write_text("SOUL_MARKER")
-        (root / "sample.txt").write_text("TOOL_RESULT_MARKER")
-        (root / "AGENTS.md").write_text("PROJECT_MARKER")
+        (home / "memories").mkdir()
+        (home / "memories/MEMORY.md").write_text("MEMORY_MARKER")
         server = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Model))
         server.calls, server.failure, server.overlap, server.titled = [], None, False, False
+        server.search_again = False
+        server.found = threading.Event()
         server.slot, server.ready = threading.Lock(), threading.Event()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.shutdown)
         route = dict(provider="custom", base_url=f"http://127.0.0.1:{server.server_port}/v1",
                      api_key="test-only")
-        (home / "config.yaml").write_text(json.dumps({
+        config = {
             "model": dict(route, default="test-model", context_length=128000),
             "agent": dict(system_prompt="CUSTOM_MARKER", api_max_retries=1, auto_recovery_cycles=0),
-            "platform_toolsets": {"cli": ["file"]},
+            "platform_toolsets": {"cli": ["session_search", "memory"]},
             "auxiliary": {"title_generation": dict(route, model="test-title")},
-            "plugins": {"enabled": ["hermes-continuous-mode"]},
-        }))
+        }
         env = dict(PATH=os.environ["PATH"], HOME=str(root), HERMES_HOME=str(home),
                    HERMES_RUNTIME_DIR=str(root / "runtime"))
-        self.addCleanup(subprocess.run, [*HERMES, "gateway", "stop"], cwd=root, env=env, timeout=40)
+        self.addCleanup(subprocess.run, [*HERMES, "gateway", "stop", "--yes"],
+                        cwd=root, env=env, timeout=40)
 
-        def launch(sig, *args):
-            server.ready.clear()
-            with subprocess.Popen([*HERMES, "continuous", *args], cwd=root, env=env, text=True,
-                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
-                deadline = time.monotonic() + 70
-                while proc.poll() is None and not server.ready.wait(0.1) and time.monotonic() < deadline:
-                    pass
-                proc.send_signal(sig)
-                try:
-                    output, _ = proc.communicate(timeout=8)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    raise
-            self.assertTrue(server.ready.is_set(), output)
-            self.assertEqual(proc.returncode, 0, output)
-            return output
+        def toggle(enabled):
+            plugin = "hermes-continuous-mode"
+            config["plugins"] = {"enabled" if enabled else "disabled": [plugin]}
+            (home / "config.yaml").write_text(json.dumps(config))
+            if (home / "state.db").exists():
+                # Same gateway reload as `hermes plugins enable/disable`, without
+                # creating a new package environment in every temporary profile.
+                subprocess.run([sys.executable, "-c", "from hermes_cli.plugins_activation import "
+                                "reload_running_gateway; assert reload_running_gateway()['reloaded']"],
+                               env=env, cwd=root, timeout=30, check=True)
 
-        output = launch(signal.SIGINT)
-        self.assertIn("retrying in 3s", output)
-        self.assertIn("recovered", output)
+        def chat(text):
+            subprocess.run([*HERMES, "chat", "--source", "cli", "--oneshot", "-q", text],
+                           env=env, cwd=root, timeout=60, check=True)
+
+        def hidden_session():
+            with sqlite3.connect(home / "state.db") as db:
+                rows = db.execute("SELECT id, hidden FROM sessions WHERE source='tool'").fetchall()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0][1], 1)
+            return rows[0][0]
+
+        toggle(False)
+        chat("My goal is GOAL_MARKER_A.")
+        self.assertFalse(server.calls)
+        toggle(True)
+        self.assertTrue(server.ready.wait(40))
+        chat("My new goal is GOAL_MARKER_B.")
+        server.search_again = True
+        self.assertTrue(server.found.wait(15))
+        toggle(False)
+        session = hidden_session()
+        time.sleep(1)
+        before = len(server.calls)
+        self.assertIn("retrying in 3s", (home / "logs/gateway.log").read_text())
         self.assertTrue(server.titled)
         self.assertFalse(server.overlap)
         self.assertEqual([m["role"] for m in server.calls[1]], ["system", "user", "assistant", "tool"])
-        session = output.split("Session: ")[1].splitlines()[0]
-        before = len(server.calls)
-        self.assertIn(f"Session: {session}", launch(signal.SIGTERM, "--resume", session))
-        self.assertGreater(len(server.calls), before)
+        self.assertIn("GOAL_MARKER_A", str(server.calls[1][-1]))
+
+        time.sleep(1)
+        self.assertEqual(len(server.calls), before)
+        server.ready.clear()
+        toggle(True)
+        self.assertTrue(server.ready.wait(30))
+        toggle(False)
+        self.assertEqual(session, hidden_session())
         history = server.calls[before]
-        for marker in ("CUSTOM_MARKER", "PROJECT_MARKER", "SOUL_MARKER", "TOOL_RESULT_MARKER", "recovered"):
+        for marker in ("CUSTOM_MARKER", "SOUL_MARKER", "MEMORY_MARKER", "GOAL_MARKER_B", "recovered"):
             self.assertIn(marker, str(history))
-        self.assertEqual({m["content"] for m in history if m["role"] == "user"}, {"Continue."})
+        prompts = [m["content"] for m in history if m["role"] == "user"]
+        self.assertGreater(len(prompts), 1)
+        self.assertIn("session_search", prompts[0])
+        self.assertEqual(len(set(prompts)), 1)
 
 
 if __name__ == "__main__":
