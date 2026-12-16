@@ -24,13 +24,11 @@ To resume the same session, run `hermes plugins enable hermes-continuous-mode`.
 
 ## What Hermes receives
 
-While enabled, the plugin adds one line to each new session's system prompt. Hermes keeps that prompt for the life of the session, even after you disable the plugin.
-
-> A continuous background session is enabled to advance the user's goals.
+Ask “What did you work on in the background?” in a new chat. While enabled, the plugin gives Hermes the hidden session ID and the `session_search` call to read it. Hermes freezes system prompts, so existing chats keep their original instructions.
 
 After each completed turn, including tools and memory review, the plugin repeats the same message it used to start.
 
-> Each turn, check recent chats with session_search. Use updates, memory and prior progress to advance my goals. Follow my instructions and preferences.
+> Each turn, check recent chats with session_search. Use updates, memory and prior progress to advance my goals. Follow my instructions and preferences. Work sequentially without subagents.
 
 Keep Hermes' built-in `session_search` tool enabled for fresh lookups. The message asks for a search on every turn. The model decides whether to call the tool. Your instructions, memory, context compression, tool permissions and approvals still apply. If Hermes needs input, the gateway log shows how to open the session. Hidden sessions are still stored in Hermes history.
 

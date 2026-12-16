@@ -9,9 +9,11 @@ import uuid
 from contextvars import copy_context
 
 log = logging.getLogger(__name__)
+REQUEST_ID = "hermes-continuous-mode"
 MESSAGE = (
     "Each turn, check recent chats with session_search. Use updates, memory and "
-    "prior progress to advance my goals. Follow my instructions and preferences."
+    "prior progress to advance my goals. Follow my instructions and preferences. "
+    "Work sequentially without subagents."
 )
 RETRY_SECONDS = 3
 
@@ -20,10 +22,15 @@ def register(ctx):
     # Hermes also loads plugins in CLI processes and during discovery.
     if os.environ.get("_HERMES_GATEWAY") != "1" or "gateway.run" not in sys.modules:
         return
+    from gateway.owner_identity import host_owner_subject
+    from hermes_constants import get_hermes_home
+    from persistence.authority.bindings import local_session_id
     from .inference import install
 
+    # Use Hermes' own ID so even a chat opened during startup gets the right prompt.
+    session = local_session_id(str(get_hermes_home().resolve()), host_owner_subject(), REQUEST_ID)
     ctx.register_system_prompt_section(
-        "continuous-mode", "A continuous background session is enabled to advance the user's goals."
+        "continuous-mode", f'Continuous mode enabled. Review background work with session_search(session_id="{session}").'
     )
     stop = threading.Event()
     ctx.on_unload(install().close)
@@ -55,7 +62,7 @@ async def background(stop):
             async with connect_gateway(endpoint=gateway.endpoint) as client:
                 # The same creation request resumes the same conversation after restart.
                 chat = await client.rpc("session.create", source="tool", hidden=True,
-                                        request_id="hermes-continuous-mode", follow_profile_config=True)
+                                        request_id=REQUEST_ID, follow_profile_config=True)
                 session = chat["stored_session_id"]
                 log.info("Continuous mode session %s", session)
                 if chat["queue_held"] or any(p["status"] == "unknown" for p in chat["pending"]):

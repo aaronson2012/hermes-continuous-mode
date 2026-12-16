@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -48,9 +49,17 @@ class Model(BaseHTTPRequestHandler):
             state.titled = True
             time.sleep(1)  # force contention with the next main request
             message["content"] = "Test title"
+        elif normal and history[-1]["role"] == "tool":
+            state.review = json.loads(history[-1]["content"])
+            message["content"] = "Reviewed"
         elif normal:
             state.chat_prompts.append(history[0]["content"])
             message["content"] = "Understood"
+            if match := re.search(r'session_search\(session_id="([^"]+)"\)', history[0]["content"]):
+                message.update(content=None, tool_calls=[{
+                    "index": 0, "id": "review", "type": "function",
+                    "function": {"name": "session_search", "arguments": json.dumps({"session_id": match[1]})},
+                }])
         elif not state.calls or (state.search_again and history[-1]["content"] == state.calls[0][-1]["content"]):
             state.search_again = False
             message.update(content=None, tool_calls=[{
@@ -187,9 +196,11 @@ class ContinuousTest(unittest.TestCase):
         self.assertIn("GOAL_MARKER_A", str(server.calls[1][-1]))
 
         chat("Review GOAL_MARKER_B.")
-        notice = "A continuous background session is enabled to advance the user's goals."
+        notice = f'session_search(session_id="{session}")'
         self.assertEqual([prompt.count(notice) for prompt in server.chat_prompts], [0, 1, 0])
         self.assertEqual(server.calls[0][0]["content"].count(notice), 1)
+        self.assertEqual(server.review["session_id"], session)
+        self.assertIn("goals checked", str(server.review["messages"]))
         self.assertEqual(len(server.calls), before)
         server.ready.clear()
         toggle(True)
@@ -202,6 +213,8 @@ class ContinuousTest(unittest.TestCase):
         prompts = [m["content"] for m in history if m["role"] == "user"]
         self.assertGreater(len(prompts), 1)
         self.assertIn("session_search", prompts[0])
+        self.assertIn("Work sequentially without subagents.", prompts[0])
+        self.assertNotIn("Work sequentially without subagents.", server.chat_prompts[1])
         self.assertEqual(len(set(prompts)), 1)
 
 
