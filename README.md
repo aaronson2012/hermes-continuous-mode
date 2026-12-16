@@ -24,6 +24,10 @@ To resume the same session, run `hermes plugins enable hermes-continuous-mode`.
 
 ## What Hermes receives
 
+While enabled, the plugin adds one line to each new session's system prompt. Hermes keeps that prompt for the life of the session, even after you disable the plugin.
+
+> A continuous background session is enabled to advance the user's goals.
+
 After each completed turn, including tools and memory review, the plugin repeats the same message it used to start.
 
 > Each turn, check recent chats with session_search. Use updates, memory and prior progress to advance my goals. Follow my instructions and preferences.

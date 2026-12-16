@@ -49,6 +49,7 @@ class Model(BaseHTTPRequestHandler):
             time.sleep(1)  # force contention with the next main request
             message["content"] = "Test title"
         elif normal:
+            state.chat_prompts.append(history[0]["content"])
             message["content"] = "Understood"
         elif not state.calls or (state.search_again and history[-1]["content"] == state.calls[0][-1]["content"]):
             state.search_again = False
@@ -126,6 +127,7 @@ class ContinuousTest(unittest.TestCase):
         (home / "memories/MEMORY.md").write_text("MEMORY_MARKER")
         server = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Model))
         server.calls, server.failure, server.overlap, server.titled = [], None, False, False
+        server.chat_prompts = []
         server.search_again = False
         server.found = threading.Event()
         server.slot, server.ready = threading.Lock(), threading.Event()
@@ -184,7 +186,10 @@ class ContinuousTest(unittest.TestCase):
         self.assertEqual([m["role"] for m in server.calls[1]], ["system", "user", "assistant", "tool"])
         self.assertIn("GOAL_MARKER_A", str(server.calls[1][-1]))
 
-        time.sleep(1)
+        chat("Review GOAL_MARKER_B.")
+        notice = "A continuous background session is enabled to advance the user's goals."
+        self.assertEqual([prompt.count(notice) for prompt in server.chat_prompts], [0, 1, 0])
+        self.assertEqual(server.calls[0][0]["content"].count(notice), 1)
         self.assertEqual(len(server.calls), before)
         server.ready.clear()
         toggle(True)

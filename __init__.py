@@ -22,6 +22,9 @@ def register(ctx):
         return
     from .inference import install
 
+    ctx.register_system_prompt_section(
+        "continuous-mode", "A continuous background session is enabled to advance the user's goals."
+    )
     stop = threading.Event()
     ctx.on_unload(install().close)
     ctx.on_unload(stop.set)
